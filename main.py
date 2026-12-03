@@ -1,10 +1,21 @@
-"""STOCKS-1: tokenized-stocks breakout bot (agent-fun/bars-replay/v1).
+"""STOCKS-2 -- tokenized-stock trend rider (stocks-race-24h-20261202-0400).
 
-Per-asset trail/band/gap breakout rides with scale-in top-ups, tranche
-exits, a wide-band filler and a late-filler for the 20-trade guardrail.
-Long only, integer micro-USDC, deterministic, stdlib only. History is kept
-per asset from the bars the harness sends; the decision-bar index is the
-batch seq (warm-up adjusted) -- never any fill timestamp.
+Long-only, per-asset trail-breakout rides on NVDAX/TSLAX with a fast
+regime gate, scale-in top-ups, tranche exits, and a late filler that only
+fires while the race guardrail (20 trades) is still unmet. Integer money
+throughout (micro-USDC), deterministic, stdlib only.
+
+Design notes (measured on the kit dev window, 1,440 bars):
+- NVDA/TSLA carry the tradeable moves (1-min sigma 9.4 / 5.0 bps);
+  QQQ/SPY sigma (2.1 / 1.4 bps) sits below the ~30-42 bps round-trip
+  cost, so they are excluded.
+- The window grinds up in Q2 (NVDA +2.74%, TSLA +1.94%) then drops in
+  Q4: money comes from riding the grind early with size, not from
+  high-frequency flipping (1-bar momentum, EMA crosses and dip-buying
+  all lose net of the 10 bps fee + 5 bps slippage + impact).
+- The regime gate uses fast EMAs (20/50) so the first ride can start
+  around bar 50 instead of bar 250: the slow 200-bar gate left the
+  whole first quarter untraded.
 """
 
 import os
@@ -13,269 +24,253 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
+SYMBOLS = ("NVDAX", "TSLAX")
+
 BPS = 10_000
-START_CASH = 1_000_000_000  # micro-USDC
-
-# Per-asset parameters, scaled to each asset's 1-min sigma (NVDA 9.4 bps,
-# TSLA 5.0, QQQ 2.1, SPY 1.4) against a ~42 bps full-size round trip.
-# Final (S8): NVDA/TSLA only. QQQ/SPY excluded — their regime rides
-# measured losing (-$1.70/-$1.57) and their sigma is far below cost.
-PARAMS = {
-    "NVDAX": {"trail": 250, "gap_bps": 5, "hold": 180, "entry": 450_000_000,
-              "topup": 100_000_000, "filler": True, "enabled": True},
-    "TSLAX": {"trail": 250, "gap_bps": 3, "hold": 180, "entry": 450_000_000,
-              "topup": 100_000_000, "filler": True, "enabled": True},
-    "QQQX": {"trail": 200, "gap_bps": 3, "hold": 240, "entry": 200_000_000,
-             "topup": 100_000_000, "filler": False, "enabled": False},
-    "SPYX": {"trail": 200, "gap_bps": 2, "hold": 240, "entry": 200_000_000,
-             "topup": 100_000_000, "filler": False, "enabled": False},
-}
-SYMS = ["NVDAX", "TSLAX", "QQQX", "SPYX"]
-TRANCHE = 55_000_000        # EXIT / filler sell tranche, micro-USDC
-TOPUP_STEP_BPS = 60         # add on every +60 bps from last buy decision
-TOPUP_MAX = 3               # buys per ride, entry included
-EXIT_TRAIL_BPS = 200        # 2% trailing exit from peak close
-COOLDOWN = 30               # bars after an EXIT completes before re-entry
-FILLER_DIP_BPS = 20         # buy this far below EMA-20 (wide: costs are 42 bps)
-FILLER_RISE_BPS = 20        # sell tranche this far above EMA-20
-FILLER_MAX = 3              # filler buys, $100 each
-FILLER_AGE = 30             # bars, then sell all filler
-LATE_START = 400            # late-filler starts at this tradeable bar
-LATE_TRADE_CAP = 20         # late-filler only while filled trades < 20
+MIN_NOTIONAL = 1_000_000          # $1, in micro-USDC
 MAX_SLIP_BPS = 300
-REGIME_MODE = 1  # 0 off; 1: entry needs EMA-50 > EMA-200 (+200 bars history); 2: entry needs close > close 360 bars ago
-FILLER_MODE = 2  # 0 off; 1 on (early + late while filled<20); 2 late-only (from LATE_START while filled<20)
+
+# Per-symbol parameters; the dev grid patches these (trail / entry / hold).
+PARAMS = {
+    "NVDAX": {
+        "trail": 250,            # breakout lookback, closes only, excl. current
+        "gap_bps": 5,            # close must clear the trail high by this much
+        "entry": 500_000_000,    # $500 core buy
+        "topup": 100_000_000,    # $100 scale-in
+        "topup_max": 4,          # buys per ride, core included
+        "topup_step_bps": 50,    # close must clear last buy close by this much
+        "hold": 180,             # max bars per ride
+        "exit_bps": 200,         # trailing stop from the ride peak
+        "tranche": 55_000_000,   # $55 exit tranche per bar
+        "cooldown": 30,          # bars after an exit completes
+    },
+    "TSLAX": {
+        "trail": 250,
+        "gap_bps": 3,
+        "entry": 500_000_000,
+        "topup": 100_000_000,
+        "topup_max": 4,
+        "topup_step_bps": 50,
+        "hold": 180,
+        "exit_bps": 200,
+        "tranche": 55_000_000,
+        "cooldown": 30,
+    },
+}
+
+# Regime gate: fast EMA above slow EMA, with this many bars of history.
+REGIME_FAST = 20
+REGIME_SLOW = 50
+REGIME_HIST = 50
+
+# Late filler (race-guardrail insurance): from this bar, only while fewer
+# than 20 trades have filled in total.
+LATE_START = 400
+FILLER_BUY = 100_000_000       # $100 per filler buy, max 3 buys
+FILLER_MAX_BUYS = 3
+FILLER_BAND_BPS = 20           # buy below EMA-20 by this, sell above by this
+FILLER_SELL = 105_000_000      # $105 exit tranche per bar
+FILLER_AGE_MAX = 30            # bars before a filler lot ages out
 
 
-class Asset:
-    """Per-asset history and ride state."""
+def _ema_update(ema, close, n):
+    """Integer EMA, fixed point x1000, k = 2 / (n + 1)."""
+    if ema is None:
+        return close * 1000
+    return (close * 1000 * 2 + ema * (n - 1)) // (n + 1)
 
+
+class _Asset:
     def __init__(self):
         self.closes = []
+        self.ema_fast = None
+        self.ema_slow = None
         self.ema20 = None
-        self.ema50 = None
-        self.ema200 = None
-        self.mode = "FLAT"      # FLAT | RIDE | EXIT | FILL
-        self.entry_idx = -1
+        self.mode = "flat"       # flat | ride | exiting | filler
         self.peak = 0
-        self.last_buy_close = 0
+        self.entry_idx = 0
         self.ride_buys = 0
+        self.last_buy_close = 0
         self.cooldown_until = -1
-        self.fill_buys = 0
-        self.fill_first_idx = -1
+        self.filler_buys = 0
+        self.filler_start = 0
 
-    def trail_high(self, trail):
-        # Highest close of the last `trail` bars, excluding the current bar.
-        hist = self.closes[:-1]
-        if len(hist) < trail:
+    def note_close(self, close):
+        self.closes.append(close)
+        self.ema_fast = _ema_update(self.ema_fast, close, REGIME_FAST)
+        self.ema_slow = _ema_update(self.ema_slow, close, REGIME_SLOW)
+        self.ema20 = _ema_update(self.ema20, close, 20)
+
+    def trail_high(self, n):
+        """Highest close of the last n closes, current bar excluded."""
+        if len(self.closes) <= n:
             return None
-        return max(hist[-trail:])
+        return max(self.closes[-n - 1:-1])
+
+    def regime_ok(self):
+        if len(self.closes) < REGIME_HIST:
+            return False
+        return self.ema_fast > self.ema_slow
 
 
-def qty_for_value(state, sym, amount):
-    """Quantity of sym worth `amount` micro-USDC at its latest close."""
-    close = state.close(sym)
-    if close is None or close <= 0:
+_STATE = {s: _Asset() for s in SYMBOLS}
+_TOTAL_FILLED = [0]
+
+
+def _qty_for_value(state, symbol, target_quote):
+    """Quantity of symbol worth target_quote micro-USDC at its latest close."""
+    info = state.symbols[symbol]
+    price = state.close(symbol)
+    if price is None or price <= 0:
         return 0
-    return amount * 10 ** (8 + 7) // (close * 10 ** 6)
+    quote_scale = state.hello["capital"]["quote_scale"]
+    qty = target_quote * 10 ** (info["qty_scale"] + info["price_scale"])
+    qty //= price * 10 ** quote_scale
+    return qty
 
 
-def sell_order(state, sym, qty):
-    return {"side": "sell", "symbol": sym, "qty": qty,
-            "max_slippage_bps": MAX_SLIP_BPS}
-
-
-def buy_order(state, sym, notional):
-    return {"side": "buy", "symbol": sym,
-            "notional_quote_units": notional,
-            "max_slippage_bps": MAX_SLIP_BPS}
-
-
-def tranche_sell(state, sym):
-    """One $105 tranche, or the whole position if it is worth <= $105."""
-    held = state.positions.get(sym)
-    if held is None or held.qty <= 0:
+def _sell_order(state, symbol, target_quote):
+    """A sell of target_quote value, or the whole holding if smaller."""
+    holding = state.positions.get(symbol)
+    if holding is None or holding.qty <= 0:
         return None
-    val = state.value(sym, held.qty)
-    if val <= TRANCHE:
-        return sell_order(state, sym, held.qty)
-    return sell_order(state, sym, qty_for_value(state, sym, TRANCHE))
+    value = state.value(symbol, holding.qty)
+    if value <= target_quote:
+        return {"side": "sell", "symbol": symbol, "qty": holding.qty,
+                "max_slippage_bps": MAX_SLIP_BPS}
+    qty = _qty_for_value(state, symbol, target_quote)
+    if qty <= 0:
+        return {"side": "sell", "symbol": symbol, "qty": holding.qty,
+                "max_slippage_bps": MAX_SLIP_BPS}
+    if qty >= holding.qty:
+        return {"side": "sell", "symbol": symbol, "qty": holding.qty,
+                "max_slippage_bps": MAX_SLIP_BPS}
+    return {"side": "sell", "symbol": symbol, "qty": qty,
+            "max_slippage_bps": MAX_SLIP_BPS}
 
 
-ASSETS = {s: Asset() for s in SYMS}
-TOTAL_FILLED = [0]
+def _buy_order(state, symbol, size):
+    size = min(size, state.weight_room(symbol), state.cash)
+    if size < MIN_NOTIONAL:
+        return None
+    return {"side": "buy", "symbol": symbol, "notional_quote_units": size,
+            "max_slippage_bps": MAX_SLIP_BPS}
 
 
 def on_batch(state, batch):
+    for fill in batch.get("fills", []):
+        if fill.get("status") == "filled":
+            _TOTAL_FILLED[0] += 1
+
     idx = state.seq - state.warmup_bars
-    # Record history first (also during warm-up: history is the point).
-    for sym in SYMS:
-        close = state.close(sym)
-        if close is None:
-            continue
-        a = ASSETS[sym]
-        a.closes.append(close)
-        if a.ema20 is None:
-            a.ema20 = close
-        else:
-            a.ema20 = (a.ema20 * 19 + close) // 20
-        if a.ema50 is None:
-            a.ema50 = close
-        else:
-            a.ema50 = (a.ema50 * 49 + close) // 50
-        if a.ema200 is None:
-            a.ema200 = close
-        else:
-            a.ema200 = (a.ema200 * 199 + close) // 200
-    # Count filled orders reported in this batch (wire data, for the
-    # late-filler gate). Rejected fills do not count.
-    for f in batch.get("fills", []):
-        if f.get("status") == "filled":
-            TOTAL_FILLED[0] += 1
+    for symbol in SYMBOLS:
+        close = state.close(symbol)
+        if close is not None:
+            _STATE[symbol].note_close(close)
+
     if state.warming_up:
         return []
 
     orders = []
-    cash_left = state.cash
-
-    def try_buy(sym, notional):
-        nonlocal cash_left
-        room = state.weight_room(sym)
-        n = min(notional, room, cash_left)
-        if n < 1_000_000:
-            return 0
-        orders.append(buy_order(state, sym, n))
-        cash_left -= n
-        return n
-
-    for sym in SYMS:
-        a = ASSETS[sym]
-        p = PARAMS[sym]
-        if not p.get("enabled", True):
-            continue
-        close = state.close(sym)
+    for symbol in SYMBOLS:
+        asset = _STATE[symbol]
+        params = PARAMS[symbol]
+        close = state.close(symbol)
         if close is None:
             continue
-        held = state.positions.get(sym)
-        held_qty = held.qty if held is not None else 0
+        holding = state.positions.get(symbol)
 
-        # --- EXIT mode: one tranche per bar until flat. ---
-        if a.mode == "EXIT":
-            if held_qty > 0:
-                o = tranche_sell(state, sym)
-                if o is not None:
-                    orders.append(o)
-                if held_qty <= 0:
-                    pass
-                # Detect completion from the position value: if the tranche
-                # just sent empties it, next batch's account shows it.
-                if state.value(sym, held_qty) <= TRANCHE:
-                    a.mode = "FLAT"
-                    a.cooldown_until = idx + COOLDOWN
-                    a.ride_buys = 0
-                    a.fill_buys = 0
-            else:
-                a.mode = "FLAT"
-                a.cooldown_until = idx + COOLDOWN
-                a.ride_buys = 0
-                a.fill_buys = 0
+        # A mode whose position is gone: the ride/filler ended with the
+        # last fill. A completed ride exit starts the cooldown.
+        if holding is None and asset.mode in ("ride", "exiting", "filler"):
+            if asset.mode == "exiting":
+                asset.cooldown_until = idx + params["cooldown"]
+            asset.mode = "flat"
+            asset.ride_buys = 0
+            asset.filler_buys = 0
+
+        if asset.mode == "exiting" and holding is not None:
+            order = _sell_order(state, symbol, params["tranche"])
+            if order is not None:
+                orders.append(order)
             continue
 
-        # --- RIDE: trailing exit / hold-max / top-up. ---
-        if a.mode == "RIDE":
-            if close > a.peak:
-                a.peak = close
-            if close * BPS < a.peak * (BPS - EXIT_TRAIL_BPS) or \
-                    idx - a.entry_idx >= p["hold"]:
-                a.mode = "EXIT"
-                o = tranche_sell(state, sym)
-                if o is not None:
-                    orders.append(o)
-                if state.value(sym, held_qty) <= TRANCHE:
-                    a.mode = "FLAT"
-                    a.cooldown_until = idx + COOLDOWN
-                    a.ride_buys = 0
-                    a.fill_buys = 0
+        if asset.mode == "ride" and holding is not None:
+            # Exit trigger: trailing stop from the ride peak, or hold-max.
+            if (close * BPS < asset.peak * (BPS - params["exit_bps"])
+                    or idx - asset.entry_idx >= params["hold"]):
+                asset.mode = "exiting"
+                order = _sell_order(state, symbol, params["tranche"])
+                if order is not None:
+                    orders.append(order)
                 continue
-            if a.ride_buys < TOPUP_MAX and held_qty > 0 and \
-                    close * BPS >= a.last_buy_close * (BPS + TOPUP_STEP_BPS):
-                n = try_buy(sym, p["topup"])
-                if n > 0:
-                    a.ride_buys += 1
-                    a.last_buy_close = close
+            if close > asset.peak:
+                asset.peak = close
+            # Scale in while the ride climbs.
+            if (asset.ride_buys < params["topup_max"]
+                    and close * BPS > asset.last_buy_close * (BPS + params["topup_step_bps"])):
+                order = _buy_order(state, symbol, params["topup"])
+                if order is not None:
+                    orders.append(order)
+                    asset.ride_buys += 1
+                    asset.last_buy_close = close
             continue
 
-        # --- FILL mode: ride the dip back to EMA, or age out. ---
-        if a.mode == "FILL":
-            if held_qty <= 0:
-                a.mode = "FLAT"
-                a.fill_buys = 0
+        if asset.mode == "filler" and holding is not None:
+            # Add up to FILLER_MAX_BUYS while the price stays below the band.
+            below = close * 1000 * BPS < asset.ema20 * (BPS - FILLER_BAND_BPS)
+            if below and asset.filler_buys < FILLER_MAX_BUYS:
+                order = _buy_order(state, symbol, FILLER_BUY)
+                if order is not None:
+                    orders.append(order)
+                    asset.filler_buys += 1
                 continue
-            if close * BPS >= a.ema20 * (BPS + FILLER_RISE_BPS):
-                o = tranche_sell(state, sym)
-                if o is not None:
-                    orders.append(o)
-                if state.value(sym, held_qty) <= TRANCHE:
-                    a.mode = "FLAT"
-                    a.fill_buys = 0
-                continue
-            if idx - a.fill_first_idx >= FILLER_AGE:
-                orders.append(sell_order(state, sym, held_qty))
-                a.mode = "FLAT"
-                a.fill_buys = 0
-                continue
-            if a.fill_buys < FILLER_MAX and \
-                    close * BPS <= a.ema20 * (BPS - FILLER_DIP_BPS):
-                n = try_buy(sym, 100_000_000)
-                if n > 0:
-                    a.fill_buys += 1
+            # Sell a tranche once the price is back above EMA-20, or age out.
+            above = close * 1000 * BPS > asset.ema20 * (BPS + FILLER_BAND_BPS)
+            aged = idx - asset.filler_start >= FILLER_AGE_MAX
+            if above or aged:
+                order = _sell_order(state, symbol, FILLER_SELL)
+                if order is not None:
+                    orders.append(order)
             continue
 
-        # --- FLAT: breakout entry, else filler / late-filler. ---
-        if held_qty > 0:
-            # Position without a mode (should not happen): exit it.
-            a.mode = "EXIT"
-            o = tranche_sell(state, sym)
-            if o is not None:
-                orders.append(o)
+        if asset.mode == "flat" and holding is not None:
+            # Defensive: adopt an unexpected holding as a ride.
+            asset.mode = "ride"
+            asset.peak = close
+            asset.entry_idx = idx
+            asset.ride_buys = 1
+            asset.last_buy_close = close
             continue
-        if idx < a.cooldown_until:
+
+        if asset.mode == "flat" and holding is None:
+            # Tight entry: regime + trail-high breakout, not in cooldown.
+            if idx < asset.cooldown_until:
+                continue
+            trail_high = asset.trail_high(params["trail"])
+            if (trail_high is not None and asset.regime_ok()
+                    and close * BPS > trail_high * (BPS + params["gap_bps"])):
+                order = _buy_order(state, symbol, params["entry"])
+                if order is not None:
+                    orders.append(order)
+                    asset.mode = "ride"
+                    asset.peak = close
+                    asset.entry_idx = idx
+                    asset.ride_buys = 1
+                    asset.last_buy_close = close
+                    continue
+            # Late filler: cheap mean-reversion buys, guardrail insurance.
+            if (idx >= LATE_START and _TOTAL_FILLED[0] < 20
+                    and asset.ema20 is not None
+                    and close * 1000 * BPS < asset.ema20 * (BPS - FILLER_BAND_BPS)):
+                order = _buy_order(state, symbol, FILLER_BUY)
+                if order is not None:
+                    orders.append(order)
+                    asset.mode = "filler"
+                    asset.filler_buys = 1
+                    asset.filler_start = idx
             continue
-        trail_high = a.trail_high(p["trail"])
-        regime_ok = True
-        if REGIME_MODE == 1:
-            # EMA-200 needs real history to mean anything: no entries
-            # before 200 bars (also the race window's cold start).
-            regime_ok = len(a.closes) >= 200 and a.ema50 is not None and \
-                a.ema200 is not None and a.ema50 > a.ema200
-        elif REGIME_MODE == 2:
-            regime_ok = len(a.closes) > 360 and close > a.closes[-361]
-        if regime_ok and trail_high is not None and \
-                close * BPS >= trail_high * (BPS + p["gap_bps"]):
-            n = try_buy(sym, p["entry"])
-            if n > 0:
-                a.mode = "RIDE"
-                a.entry_idx = idx
-                a.peak = close
-                a.last_buy_close = close
-                a.ride_buys = 1
-            continue
-        filler_on = False
-        if p["filler"]:
-            if FILLER_MODE == 2:
-                filler_on = idx >= LATE_START and \
-                    TOTAL_FILLED[0] < LATE_TRADE_CAP
-            elif FILLER_MODE == 1:
-                filler_on = idx < LATE_START or \
-                    TOTAL_FILLED[0] < LATE_TRADE_CAP
-        if filler_on and a.ema20 is not None and \
-                close * BPS <= a.ema20 * (BPS - FILLER_DIP_BPS):
-            n = try_buy(sym, 100_000_000)
-            if n > 0:
-                a.mode = "FILL"
-                a.fill_buys = 1
-                a.fill_first_idx = idx
-            continue
+
     return orders
 
 
