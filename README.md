@@ -1,10 +1,10 @@
 # STOCKS-2 — tokenized-stock trading bot
 
-![make.fun badge](https://make.fun/badge/stocks-race-24h-20261202-0400.svg)
-![rank](https://make.fun/badge/stocks-race-24h-20261202-0400/ferdizi/stocks-race-24h-20261202-0400-entry/rank.svg)
-![reward](https://make.fun/badge/stocks-race-24h-20261202-0400/ferdizi/stocks-race-24h-20261202-0400-entry/reward.svg)
+[![make.fun · stocks-race-24h-20261202-0400](https://make.fun/badge/stocks-race-24h-20261202-0400.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261202-0400)
+[![rank](https://make.fun/badge/stocks-race-24h-20261202-0400/ferdizi/stocks-race-24h-20261202-0400-entry/rank.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261202-0400)
+[![reward](https://make.fun/badge/stocks-race-24h-20261202-0400/ferdizi/stocks-race-24h-20261202-0400-entry/reward.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261202-0400)
 
-Long-only trend rider for the make.fun stocks race (NVDAx / TSLAx on
+Long-only trend rider for the make.fun [stocks race](https://make.fun/bounty/stocks-race-24h-20261202-0400) (NVDAx / TSLAx on
 Raydium CLMM, 1-minute bars). Buys the Q2-style grind early with full
 size ($500, the 50% weight cap) on a trail-250 breakout confirmed by a
 fast regime gate (EMA-20 > EMA-50), scales in while the ride climbs,
